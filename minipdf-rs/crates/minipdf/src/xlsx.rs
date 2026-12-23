@@ -2956,9 +2956,20 @@ fn parse_xlsx_color(node: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]) ->
                 .and_then(|index| theme_colors.get(index).copied())
         })
         .or_else(|| {
-            node.attribute("indexed")
-                .and_then(|value| value.parse::<usize>().ok())
-                .and_then(indexed_color)
+            let index = node.attribute("indexed")?.parse::<usize>().ok()?;
+            // A workbook can replace the default palette (styles.xml, `colors`).
+            let custom = node
+                .document()
+                .descendants()
+                .find(|node| node.has_tag_name("indexedColors"))
+                .and_then(|palette| {
+                    palette
+                        .children()
+                        .filter(|node| node.has_tag_name("rgbColor"))
+                        .nth(index)
+                })
+                .map(|color| color.attribute("rgb").and_then(parse_rgb_color));
+            custom.unwrap_or_else(|| indexed_color(index))
         })?;
     let tint = node
         .attribute("tint")
@@ -2968,17 +2979,23 @@ fn parse_xlsx_color(node: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]) ->
     Some(apply_color_tint(color, tint))
 }
 
+/// Default palette of ECMA-376 18.8.27; entries 0-7 repeat as 8-15.
 fn indexed_color(index: usize) -> Option<PdfColor> {
-    match index % 8 {
-        0 => Some(PdfColor::BLACK),
-        1 => Some(PdfColor::new(1.0, 1.0, 1.0)),
-        2 => Some(PdfColor::new(1.0, 0.0, 0.0)),
-        3 => Some(PdfColor::new(0.0, 1.0, 0.0)),
-        4 => Some(PdfColor::new(0.0, 0.0, 1.0)),
-        5 => Some(PdfColor::new(1.0, 1.0, 0.0)),
-        6 => Some(PdfColor::new(1.0, 0.0, 1.0)),
-        7 => Some(PdfColor::new(0.0, 1.0, 1.0)),
-        _ => None,
+    const PALETTE: [u32; 56] = [
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000,
+        0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080, 0x9999FF, 0x993366,
+        0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00,
+        0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF, 0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99,
+        0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900,
+        0xFF6600, 0x666699, 0x969696, 0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366,
+        0x333399, 0x333333,
+    ];
+    match index {
+        64 => Some(PdfColor::BLACK),
+        65 => Some(PdfColor::WHITE),
+        _ => PALETTE
+            .get(if index < 8 { index } else { index - 8 })
+            .map(|rgb| rgb_color(*rgb)),
     }
 }
 
@@ -3188,12 +3205,15 @@ fn merged_cell_render_row(merge_range: &MergeRange, page_start_row: usize) -> Op
 
 fn parse_rgb_color(value: &str) -> Option<PdfColor> {
     let rgb = value.get(value.len().checked_sub(6)?..)?;
-    let number = u32::from_str_radix(rgb, 16).ok()?;
-    Some(PdfColor::new(
+    u32::from_str_radix(rgb, 16).ok().map(rgb_color)
+}
+
+fn rgb_color(number: u32) -> PdfColor {
+    PdfColor::new(
         ((number >> 16) & 0xff) as f32 / 255.0,
         ((number >> 8) & 0xff) as f32 / 255.0,
         (number & 0xff) as f32 / 255.0,
-    ))
+    )
 }
 
 fn parse_horizontal_alignment(value: Option<&str>) -> HorizontalAlignment {

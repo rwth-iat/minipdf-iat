@@ -144,6 +144,8 @@ enum PdfOp {
         bold: bool,
         italic: bool,
         preferred_font: Option<String>,
+        /// Degrees counterclockwise around `(x, y)`.
+        rotation: f32,
     },
     Rect {
         x: f32,
@@ -205,6 +207,8 @@ struct PdfImage {
 pub struct PdfPage {
     pub width: f32,
     pub height: f32,
+    /// Drawn before `ops`, whatever the order of the calls.
+    background: Vec<PdfOp>,
     ops: Vec<PdfOp>,
 }
 
@@ -213,6 +217,7 @@ impl PdfPage {
         Self {
             width,
             height,
+            background: Vec::new(),
             ops: Vec::new(),
         }
     }
@@ -281,11 +286,53 @@ impl PdfPage {
             bold,
             italic,
             preferred_font: preferred_font.map(str::to_owned),
+            rotation: 0.0,
+        });
+    }
+
+    /// Text whose baseline starts at `(x, y)` and runs at `rotation` degrees
+    /// counterclockwise.
+    pub(crate) fn add_rotated_text(
+        &mut self,
+        text: impl Into<String>,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        style: PdfTextStyle,
+        rotation: f32,
+    ) {
+        self.ops.push(PdfOp::Text {
+            text: text.into(),
+            x,
+            y,
+            font_size,
+            color: style.color,
+            bold: style.bold,
+            italic: style.italic,
+            preferred_font: style.preferred_font.map(str::to_owned),
+            rotation,
         });
     }
 
     pub fn add_rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: PdfColor) {
         self.ops.push(PdfOp::Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+        });
+    }
+
+    pub(crate) fn add_background_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: PdfColor,
+    ) {
+        self.background.push(PdfOp::Rect {
             x,
             y,
             width,
@@ -385,7 +432,7 @@ impl PdfPage {
     }
 
     pub(crate) fn translate_y(&mut self, offset: f32) {
-        for operation in &mut self.ops {
+        for operation in self.background.iter_mut().chain(&mut self.ops) {
             match operation {
                 PdfOp::Text { y, .. }
                 | PdfOp::Rect { y, .. }
@@ -1087,7 +1134,7 @@ fn write_content_stream(
     embedded_fonts: &[EmbeddedFont],
 ) -> Vec<u8> {
     let mut content = String::new();
-    for op in &page.ops {
+    for op in page.background.iter().chain(&page.ops) {
         match op {
             PdfOp::Text {
                 text,
@@ -1098,7 +1145,17 @@ fn write_content_stream(
                 bold,
                 italic,
                 preferred_font,
+                rotation,
             } => {
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let matrix = if *rotation == 0.0 {
+                    "1 0 0 1".to_owned()
+                } else {
+                    // `+ 0.0` turns -0 into 0.
+                    let round = |value: f32| (value * 1e4).round() / 1e4 + 0.0;
+                    let (sin, cos) = (round(sin), round(cos));
+                    format!("{cos:.4} {sin:.4} {:.4} {cos:.4}", -sin + 0.0)
+                };
                 let built_in_font = match (*bold, *italic) {
                     (false, false) => "F1",
                     (true, false) => "F2",
@@ -1109,8 +1166,13 @@ fn write_content_stream(
                 let mut cursor_y = *y;
                 for run in split_font_runs(text, fonts, *bold, *italic, preferred_font.as_deref()) {
                     let Some(font_index) = run.font_index else {
+                        let (matrix, operator) = if *rotation == 0.0 {
+                            (String::new(), "Td")
+                        } else {
+                            (format!("{matrix} "), "Tm")
+                        };
                         content.push_str(&format!(
-                            "BT /{built_in_font} {:.2} Tf {:.3} {:.3} {:.3} rg {:.2} {:.2} Td ({}) Tj ET\n",
+                            "BT /{built_in_font} {:.2} Tf {:.3} {:.3} {:.3} rg {matrix}{:.2} {:.2} {operator} ({}) Tj ET\n",
                             font_size,
                             clamp_color(color.r),
                             clamp_color(color.g),
@@ -1119,7 +1181,9 @@ fn write_content_stream(
                             cursor_y,
                             escape_pdf_text(&run.text)
                         ));
-                        cursor_x += run.text.chars().count() as f32 * font_size * 0.5;
+                        let advance = run.text.chars().count() as f32 * font_size * 0.5;
+                        cursor_x += advance * cos;
+                        cursor_y += advance * sin;
                         continue;
                     };
                     let Some(resource) = embedded_fonts
@@ -1137,24 +1201,28 @@ fn write_content_stream(
                         utf16be_hex(&run.text, true)
                     ));
                     for glyph in shaped.glyphs {
-                        let glyph_x = cursor_x + glyph.x_offset as f32 * scale;
-                        let glyph_y = cursor_y + glyph.y_offset as f32 * scale;
+                        let along = |x: i32, y: i32| {
+                            let (x, y) = (x as f32 * scale, y as f32 * scale);
+                            (x * cos - y * sin, x * sin + y * cos)
+                        };
+                        let offset = along(glyph.x_offset, glyph.y_offset);
+                        let advance = along(glyph.x_advance, glyph.y_advance);
                         content.push_str(&format!(
-                            "BT /{} {:.2} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm <{:04X}> Tj ET\n",
+                            "BT /{} {:.2} Tf {:.3} {:.3} {:.3} rg {matrix} {:.2} {:.2} Tm <{:04X}> Tj ET\n",
                             resource.resource_name,
                             font_size,
                             clamp_color(color.r),
                             clamp_color(color.g),
                             clamp_color(color.b),
-                            glyph_x,
-                            glyph_y,
+                            cursor_x + offset.0,
+                            cursor_y + offset.1,
                             resource
                                 .cid_by_glyph
                                 .get(&glyph.id)
                                 .expect("shaped glyph was registered")
                         ));
-                        cursor_x += glyph.x_advance as f32 * scale;
-                        cursor_y += glyph.y_advance as f32 * scale;
+                        cursor_x += advance.0;
+                        cursor_y += advance.1;
                     }
                     content.push_str("EMC\n");
                 }

@@ -122,7 +122,8 @@ fn draws_text_rotated_by_90_degrees_as_rotated_text() {
 
 #[test]
 fn reads_indexed_colors_from_the_workbook_palette_and_the_default_palette() {
-    let sheet = r#"<sheetData><row r="1"><c r="A1" s="1"/></row></sheetData>"#.to_owned();
+    let sheet =
+        r#"<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c></row></sheetData>"#.to_owned();
     let mut book = Book {
         fills: r#"<fill/><fill><patternFill patternType="solid"><fgColor indexed="10"/></patternFill></fill>"#,
         xfs: r#"<xf/><xf fillId="1"/>"#,
