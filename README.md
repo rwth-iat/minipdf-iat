@@ -1,8 +1,8 @@
 # MiniPdf for Python
 
 > **Modified version.**
-> This is a local fork of [MiniPdf](https://github.com/mini-software/MiniPdf) 0.7.0 (Apache License 2.0, see `LICENSE`).
-> It is not the original and not published.
+> This is a fork of [MiniPdf](https://github.com/mini-software/MiniPdf) 0.7.0 (Apache License 2.0, see `LICENSE`).
+> It is not the original, not affiliated with its authors, and not on PyPI: `pip install minipdf` installs the original.
 > Every changed source file says so in its first line; the first commit holds the untouched original.
 
 ## Changes in this fork

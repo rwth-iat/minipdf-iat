@@ -38,7 +38,7 @@ minipdf = "minipdf.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/mini-software/MiniPdf"
-Repository = "https://github.com/mini-software/MiniPdf"
+Repository = "https://github.com/rwth-iat/minipdf-iat"
 
 [tool.maturin]
 module-name = "minipdf._native"
