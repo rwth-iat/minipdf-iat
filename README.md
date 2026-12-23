@@ -39,12 +39,17 @@ The XLSX reader looks up `Arial`, `Corbel`, `Garamond`, `Verdana` and a few othe
 Formulas are not recalculated: the values stored in the file are printed.
 All sheets of the workbook are printed, so remove the ones you do not need.
 
+Install a wheel from the [releases](https://github.com/rwth-iat/minipdf-iat/releases) (Windows x64, Linux x86_64, macOS arm64 and x86_64).
+
 Build and test:
 
 ```bash
 uvx maturin build --release --out dist
-(cd minipdf-rs/crates/minipdf && cargo test)
+(cd minipdf-rs && cargo test --release)
+pip install . pytest && pytest -o pythonpath= tests
 ```
+
+A pushed tag `v*` builds the wheels and publishes them as a release.
 
 ## Original description
 
@@ -77,12 +82,6 @@ scripts/Build-Python-Native.ps1
 ```
 
 The visual benchmark runner builds the extension automatically.
-
-## Install
-
-```bash
-pip install minipdf
-```
 
 ## Python API
 

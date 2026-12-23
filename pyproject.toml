@@ -5,7 +5,7 @@ build-backend = "maturin"
 
 [project]
 name = "minipdf"
-version = "0.7.0+iat.1"
+version = "0.7.0.post1"
 description = "Office-to-PDF conversion engine backed by the Rust MiniPdf core"
 readme = "README.md"
 requires-python = ">=3.10"

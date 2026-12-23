@@ -26,4 +26,4 @@ __all__ = [
     "registered_fonts",
 ]
 
-__version__ = "0.7.0+iat.1"
+__version__ = "0.7.0.post1"
