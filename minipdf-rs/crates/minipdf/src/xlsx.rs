@@ -1,3 +1,4 @@
+// Modified from MiniPdf 0.7.0 for this fork; see README.md.
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Mutex;

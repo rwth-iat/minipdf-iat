@@ -1,3 +1,4 @@
+// Modified from MiniPdf 0.7.0 for this fork; see README.md.
 mod docx;
 mod fonts;
 mod numfmt;

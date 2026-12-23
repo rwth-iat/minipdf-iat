@@ -1,3 +1,5 @@
+// Modified from MiniPdf 0.7.0 for this fork; see README.md.
+
 //! PyO3 bindings over the Rust MiniPdf engine.
 //!
 //! The extension is installed as the `minipdf._native` submodule. The Python

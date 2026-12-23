@@ -1,3 +1,4 @@
+// Modified from MiniPdf 0.7.0 for this fork; see README.md.
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

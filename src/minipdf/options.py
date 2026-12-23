@@ -1,3 +1,4 @@
+# Modified from MiniPdf 0.7.0 for this fork; see README.md.
 from __future__ import annotations
 
 import math

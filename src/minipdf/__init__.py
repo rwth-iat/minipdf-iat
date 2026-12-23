@@ -1,3 +1,4 @@
+# Modified from MiniPdf 0.7.0 for this fork; see README.md.
 from .api import (
     convert_bytes_to_pdf,
     convert_to_pdf,
@@ -25,4 +26,4 @@ __all__ = [
     "registered_fonts",
 ]
 
-__version__ = "0.7.0"
+__version__ = "0.7.0+iat.1"

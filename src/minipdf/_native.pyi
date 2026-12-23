@@ -1,3 +1,4 @@
+# Modified from MiniPdf 0.7.0 for this fork; see README.md.
 # Type stub for the optional native extension `minipdf._native`, built from
 # `minipdf-python/native`. At runtime the module is imported dynamically and
 # is absent unless the extension has been built and installed.

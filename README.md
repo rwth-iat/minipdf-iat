@@ -1,5 +1,53 @@
 # MiniPdf for Python
 
+> **Modified version.**
+> This is a local fork of [MiniPdf](https://github.com/mini-software/MiniPdf) 0.7.0 (Apache License 2.0, see `LICENSE`).
+> It is not the original and not published.
+> Every changed source file says so in its first line; the first commit holds the untouched original.
+
+## Changes in this fork
+
+All of them concern XLSX files:
+
+- Number, percentage, date, time and duration formats (`0.00`, `h:mm`, `[h]:mm`, ...).
+  Fractions, exponents and conditions are still printed as `General`.
+- `ConversionOptions(decimal_separator=",")` prints numbers as a German Excel does.
+- Registered fonts are chosen by their bold and italic style.
+- Rich text, underlines, rotated text (`textRotation` 1-180) and diagonal borders.
+- Indexed colours from the palette of the workbook.
+- Default column widths, whole page scale percentages, and padding and borders that shrink with the page.
+- Fills lie below borders, and text is anchored and clipped as in Excel.
+
+```python
+from pathlib import Path
+
+import minipdf
+
+# Same family name for all four files: each file says which face it is.
+# bold=True or italic=True overrides a file with wrong style flags.
+for face in ("Regular", "Bold", "Italic", "BoldItalic"):
+    minipdf.register_font("Calibri", Path(f"Carlito-{face}.ttf").read_bytes())
+
+options = minipdf.ConversionOptions(decimal_separator=",")
+minipdf.convert_to_pdf("form.xlsx", "form.pdf", options)
+```
+
+Register fonts once per process.
+Without a registered font of that name MiniPdf takes a system font, and without any font Helvetica, which has no umlauts here.
+The XLSX reader looks up `Arial`, `Corbel`, `Garamond`, `Verdana` and a few others by name; every other font, `Calibri` included, is drawn with `Calibri`.
+
+Formulas are not recalculated: the values stored in the file are printed.
+All sheets of the workbook are printed, so remove the ones you do not need.
+
+Build and test:
+
+```bash
+uvx maturin build --release --out dist
+(cd minipdf-rs/crates/minipdf && cargo test)
+```
+
+## Original description
+
 MiniPdf converts basic DOCX, XLSX, and PPTX content to PDF 1.4 without
 requiring Microsoft Office or LibreOffice. Conversion runs through the Rust
 MiniPdf engine in `minipdf-rs` via the PyO3 extension `minipdf._native`, which
