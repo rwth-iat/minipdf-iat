@@ -1,5 +1,6 @@
 mod docx;
 mod fonts;
+mod numfmt;
 mod office;
 mod pdf;
 mod pptx;
@@ -60,6 +61,9 @@ impl PageSize {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConversionOptions {
     pub page_size: Option<PageSize>,
+    /// Decimal separator for XLSX numbers: `.` (default) or `,`. With `,` the
+    /// thousands separator is `.`, as in a German Excel.
+    pub decimal_separator: Option<char>,
 }
 
 #[derive(Debug, Clone)]

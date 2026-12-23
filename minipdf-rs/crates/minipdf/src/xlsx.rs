@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::Mutex;
 
 use unicode_bidi::{bidi_class, BidiClass};
 use zip::ZipArchive;
@@ -7,7 +8,7 @@ use zip::ZipArchive;
 use crate::pdf::{
     helvetica_glyph_width, styled_text_width_with_font, PdfColor, PdfDocument, PdfTextStyle,
 };
-use crate::{read_zip_text, ConversionOptions, PageSize, Result};
+use crate::{numfmt, read_zip_text, ConversionOptions, MiniPdfError, PageSize, Result};
 
 const MARGIN_X: f32 = 54.0;
 const MARGIN_TOP: f32 = 70.55;
@@ -46,6 +47,7 @@ const COL_WIDTH: f32 = 47.4;
 struct CellData {
     text: String,
     is_numeric: bool,
+    number: Option<f64>,
     style: CellStyle,
 }
 
@@ -172,6 +174,21 @@ enum NumberFormat {
     ThousandsTwoDecimals,
     DollarTwoDecimals,
     DollarAccounting,
+    /// Any other supported format code without date or time parts.
+    Number(&'static str),
+    Date(&'static str),
+}
+
+/// Keeps `CellStyle` copyable; a process sees few distinct format codes.
+fn intern(text: &str) -> &'static str {
+    static TEXTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().expect("text pool lock poisoned");
+    if let Some(known) = texts.iter().find(|known| **known == text) {
+        return known;
+    }
+    let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    texts.push(text);
+    text
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -282,11 +299,21 @@ fn parse_number_format(
         Some(id) => id
             .parse::<usize>()
             .ok()
-            .and_then(|id| custom_formats.get(&id))
+            .and_then(|id| {
+                custom_formats
+                    .get(&id)
+                    .map(String::as_str)
+                    .or_else(|| numfmt::builtin_code(id))
+            })
             .map(|code| {
                 let normalized = code.to_ascii_lowercase();
                 let unescaped = normalized.replace('\\', "");
-                if normalized.contains('$') && normalized.contains("0.00") {
+                // `[$...]` marks any currency or locale; only `[$$...]` is a dollar.
+                let is_dollar = normalized
+                    .replace("[$$", "$")
+                    .replace("[$", "")
+                    .contains('$');
+                if is_dollar && normalized.contains("0.00") {
                     if normalized.contains('*') {
                         NumberFormat::DollarAccounting
                     } else {
@@ -298,8 +325,12 @@ fn parse_number_format(
                     NumberFormat::DateYearMonthDay
                 } else if unescaped.contains("#,##0") && !unescaped.contains('.') {
                     NumberFormat::ThousandsZeroDecimals
-                } else {
+                } else if numfmt::format_code(1.0, code).is_none() {
                     NumberFormat::General
+                } else if numfmt::is_date_code(code) {
+                    NumberFormat::Date(intern(code))
+                } else {
+                    NumberFormat::Number(intern(code))
                 }
             })
             .unwrap_or(NumberFormat::General),
@@ -337,10 +368,46 @@ enum SheetImageData {
 }
 
 pub(crate) fn convert_xlsx_bytes(input: &[u8], options: &ConversionOptions) -> Result<Vec<u8>> {
-    let sheets = read_xlsx_sheets(input)?;
+    if !matches!(options.decimal_separator, None | Some('.' | ',')) {
+        return Err(MiniPdfError::InvalidInput(
+            "decimal separator must be '.' or ','".to_owned(),
+        ));
+    }
+    let mut sheets = read_xlsx_sheets(input)?;
+    if options.decimal_separator == Some(',') {
+        use_decimal_comma(&mut sheets);
+    }
     let mut doc = PdfDocument::new();
     render_xlsx(&mut doc, &sheets, options.page_size);
     Ok(doc.to_bytes())
+}
+
+fn use_decimal_comma(sheets: &mut [SheetData]) {
+    for cell in sheets
+        .iter_mut()
+        .flat_map(|sheet| &mut sheet.rows)
+        .flat_map(|row| &mut row.cells)
+        .filter(|cell| {
+            cell.is_numeric
+                && !matches!(
+                    cell.style.number_format,
+                    NumberFormat::Date(_)
+                        | NumberFormat::DateMonthDayYear
+                        | NumberFormat::DateDayShortMonthYear
+                        | NumberFormat::DateYearMonthDay
+                )
+        })
+    {
+        cell.text = cell
+            .text
+            .chars()
+            .map(|ch| match ch {
+                '.' => ',',
+                ',' => '.',
+                ch => ch,
+            })
+            .collect();
+    }
 }
 
 fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
@@ -466,6 +533,7 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
                 cells: vec![CellData {
                     text: "Empty XLSX workbook".to_owned(),
                     is_numeric: false,
+                    number: None,
                     style: CellStyle::default(),
                 }],
             }],
@@ -3323,6 +3391,7 @@ fn read_sheet_rows(
             {
                 value.text = format_numeric_value(number, "", value.style.number_format);
                 value.is_numeric = true;
+                value.number = Some(number);
             }
             cells.push((col, value));
         }
@@ -3416,6 +3485,7 @@ fn read_cell_value(
         return CellData {
             text,
             is_numeric: false,
+            number: None,
             style,
         };
     }
@@ -3435,6 +3505,7 @@ fn read_cell_value(
         return CellData {
             text,
             is_numeric: false,
+            number: None,
             style,
         };
     }
@@ -3448,6 +3519,7 @@ fn read_cell_value(
             |number| format_numeric_value(number, value, style.number_format),
         ),
         is_numeric: numeric_value.is_some(),
+        number: numeric_value,
         style,
     }
 }
@@ -3476,6 +3548,9 @@ fn format_numeric_value(value: f64, source: &str, number_format: NumberFormat) -
             } else {
                 format!("$ {}", format_thousands_two_decimals(value))
             }
+        }
+        NumberFormat::Number(code) | NumberFormat::Date(code) => {
+            numfmt::format_code(value, code).unwrap_or_else(|| source.to_owned())
         }
         NumberFormat::General
             if !source.contains(['e', 'E'])
@@ -3509,7 +3584,7 @@ fn format_excel_date_year_month_day(value: f64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn excel_date_parts(value: f64) -> (i64, i64, i64) {
+pub(crate) fn excel_date_parts(value: f64) -> (i64, i64, i64) {
     let mut days = value.floor() as i64 - 25_569;
     days += 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
@@ -3576,14 +3651,13 @@ fn excel_today_serial() -> f64 {
 }
 
 fn numeric_cell_value(rows: &[RowData], col: usize, row: usize) -> Option<f64> {
-    rows.iter()
+    let cell = rows
+        .iter()
         .find(|candidate| candidate.index == row)?
         .cells
-        .get(col)?
-        .text
-        .replace(',', "")
-        .parse()
-        .ok()
+        .get(col)?;
+    cell.number
+        .or_else(|| cell.text.replace(',', "").parse().ok())
 }
 
 fn format_thousands_two_decimals(value: f64) -> String {
