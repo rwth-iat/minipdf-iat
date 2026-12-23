@@ -55,7 +55,22 @@ struct CellData {
     text: String,
     is_numeric: bool,
     number: Option<f64>,
+    /// Rich text with its own fonts; empty for plain text.
+    runs: Vec<TextRun>,
     style: CellStyle,
+}
+
+/// Part of a cell text; without a font it looks like the cell.
+#[derive(Debug, Clone)]
+struct TextRun {
+    text: String,
+    font: Option<FontStyle>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SharedText {
+    text: String,
+    runs: Vec<TextRun>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +307,7 @@ impl Default for FontStyle {
 
 #[derive(Debug, Default)]
 struct XlsxStyles {
+    theme_colors: Vec<PdfColor>,
     cells: Vec<CellStyle>,
     differential_fonts: Vec<DifferentialFontStyle>,
     differential_fills: Vec<Option<PdfColor>>,
@@ -436,8 +452,8 @@ fn use_decimal_comma(sheets: &mut [SheetData]) {
 fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
     let cursor = Cursor::new(input);
     let mut archive = ZipArchive::new(cursor)?;
-    let shared_strings = read_shared_strings(&mut archive)?;
     let styles = read_styles(&mut archive)?;
+    let shared_strings = read_shared_strings(&mut archive, &styles.theme_colors)?;
     let sheet_paths = read_sheet_paths(&mut archive)?;
     let print_title_rows = read_print_title_rows(&mut archive)?;
     let print_areas = read_print_areas(&mut archive)?;
@@ -567,6 +583,7 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
                     text: "Empty XLSX workbook".to_owned(),
                     is_numeric: false,
                     number: None,
+                    runs: Vec::new(),
                     style: CellStyle::default(),
                 }],
             }],
@@ -2056,36 +2073,7 @@ fn read_styles<R: std::io::Read + std::io::Seek>(
             fonts
                 .children()
                 .filter(|node| node.has_tag_name("font"))
-                .map(|font| {
-                    let font_name = font
-                        .children()
-                        .find(|node| node.has_tag_name("name"))
-                        .and_then(|node| node.attribute("val"));
-                    let font_size = font
-                        .children()
-                        .find(|node| node.has_tag_name("sz"))
-                        .and_then(|node| node.attribute("val"))
-                        .and_then(|value| value.parse::<f32>().ok())
-                        .unwrap_or(CELL_FONT_SIZE);
-                    FontStyle {
-                        bold: font.children().any(|node| {
-                            node.has_tag_name("b") && node.attribute("val") != Some("0")
-                        }) || font_name_is_emphasis(font_name),
-                        italic: font.children().any(|node| {
-                            node.has_tag_name("i") && node.attribute("val") != Some("0")
-                        }),
-                        underline: font.children().any(|node| {
-                            node.has_tag_name("u") && node.attribute("val") != Some("none")
-                        }),
-                        size: excel_pdf_font_size(font_name, font_size),
-                        color: font
-                            .children()
-                            .find(|node| node.has_tag_name("color"))
-                            .and_then(|node| parse_xlsx_color(node, &theme_colors))
-                            .unwrap_or(PdfColor::BLACK),
-                        preferred_font: xlsx_preferred_font(font_name),
-                    }
-                })
+                .map(|font| parse_font(font, &theme_colors))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -2354,6 +2342,7 @@ fn read_styles<R: std::io::Read + std::io::Seek>(
     let table_header_borders = collect_table_borders("headerRow");
     let table_total_borders = collect_table_borders("totalRow");
     Ok(XlsxStyles {
+        theme_colors,
         cells,
         differential_fonts,
         differential_fills,
@@ -3142,6 +3131,60 @@ fn apply_color_tint(color: PdfColor, tint: f32) -> PdfColor {
     )
 }
 
+/// Reads `font` of the styles or `rPr` of a rich text run.
+fn parse_font(font: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]) -> FontStyle {
+    let value = |name: &str| {
+        font.children()
+            .find(|node| node.has_tag_name(name))
+            .and_then(|node| node.attribute("val"))
+    };
+    let is_set = |name: &str, off: &str| {
+        font.children()
+            .any(|node| node.has_tag_name(name) && node.attribute("val") != Some(off))
+    };
+    let font_name = value("name").or_else(|| value("rFont"));
+    let font_size = value("sz")
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(CELL_FONT_SIZE);
+    FontStyle {
+        bold: is_set("b", "0") || font_name_is_emphasis(font_name),
+        italic: is_set("i", "0"),
+        underline: is_set("u", "none"),
+        size: excel_pdf_font_size(font_name, font_size),
+        color: font
+            .children()
+            .find(|node| node.has_tag_name("color"))
+            .and_then(|node| parse_xlsx_color(node, theme_colors))
+            .unwrap_or(PdfColor::BLACK),
+        preferred_font: xlsx_preferred_font(font_name),
+    }
+}
+
+/// Text of `si` or `is`.
+fn read_text(node: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]) -> SharedText {
+    let plain = |node: roxmltree::Node<'_, '_>| {
+        node.descendants()
+            .filter(|node| node.has_tag_name("t"))
+            .filter_map(|node| node.text())
+            .collect::<String>()
+    };
+    let runs = node
+        .children()
+        .filter(|node| node.has_tag_name("r"))
+        .map(|run| TextRun {
+            text: plain(run).replace("\r\n", "\n").replace('\r', "\n"),
+            font: run
+                .children()
+                .find(|node| node.has_tag_name("rPr"))
+                .map(|font| parse_font(font, theme_colors)),
+        })
+        .collect();
+    SharedText {
+        text: plain(node),
+        runs,
+    }
+}
+
 fn font_name_is_emphasis(font_name: Option<&str>) -> bool {
     font_name.is_some_and(|name| name.contains("黑体") || name.contains("小标宋"))
 }
@@ -3331,7 +3374,8 @@ fn is_kaiti_slash_date(text: &str, style: CellStyle) -> bool {
 
 fn read_shared_strings<R: std::io::Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
-) -> Result<Vec<String>> {
+    theme_colors: &[PdfColor],
+) -> Result<Vec<SharedText>> {
     let Some(shared_xml) = read_zip_text(archive, "xl/sharedStrings.xml")? else {
         return Ok(Vec::new());
     };
@@ -3339,12 +3383,7 @@ fn read_shared_strings<R: std::io::Read + std::io::Seek>(
     let strings = xml
         .descendants()
         .filter(|node| node.has_tag_name("si"))
-        .map(|si| {
-            si.descendants()
-                .filter(|node| node.has_tag_name("t"))
-                .filter_map(|node| node.text())
-                .collect::<String>()
-        })
+        .map(|si| read_text(si, theme_colors))
         .collect();
     Ok(strings)
 }
@@ -3417,7 +3456,7 @@ fn normalize_xl_path(path: &str) -> String {
 
 fn read_sheet_rows(
     sheet_xml: &str,
-    shared_strings: &[String],
+    shared_strings: &[SharedText],
     styles: &XlsxStyles,
 ) -> Result<Vec<RowData>> {
     let xml = roxmltree::Document::parse(sheet_xml)?;
@@ -3567,7 +3606,7 @@ fn cell_is_visible(cell: &CellData) -> bool {
 
 fn read_cell_value(
     cell: roxmltree::Node<'_, '_>,
-    shared_strings: &[String],
+    shared_strings: &[SharedText],
     styles: &XlsxStyles,
     default_style: CellStyle,
 ) -> CellData {
@@ -3577,18 +3616,20 @@ fn read_cell_value(
         .and_then(|value| value.parse::<usize>().ok())
         .and_then(|style_id| styles.cells.get(style_id).copied())
         .unwrap_or(default_style);
+    let text_cell = |shared: SharedText| CellData {
+        text: shared.text,
+        is_numeric: false,
+        number: None,
+        runs: shared.runs,
+        style,
+    };
     if cell_type == Some("inlineStr") {
         let text = cell
-            .descendants()
-            .filter(|node| node.has_tag_name("t"))
-            .filter_map(|node| node.text())
-            .collect::<String>();
-        return CellData {
-            text,
-            is_numeric: false,
-            number: None,
-            style,
-        };
+            .children()
+            .find(|node| node.has_tag_name("is"))
+            .map(|node| read_text(node, &styles.theme_colors))
+            .unwrap_or_default();
+        return text_cell(text);
     }
 
     let value = cell
@@ -3603,12 +3644,7 @@ fn read_cell_value(
             .ok()
             .and_then(|index| shared_strings.get(index).cloned())
             .unwrap_or_default();
-        return CellData {
-            text,
-            is_numeric: false,
-            number: None,
-            style,
-        };
+        return text_cell(text);
     }
 
     let numeric_value = matches!(cell_type, None | Some("n"))
@@ -3621,6 +3657,7 @@ fn read_cell_value(
         ),
         is_numeric: numeric_value.is_some(),
         number: numeric_value,
+        runs: Vec::new(),
         style,
     }
 }
@@ -4750,6 +4787,8 @@ fn render_xlsx_row(
         clip_width: f32,
         should_clip: bool,
         lines: Vec<String>,
+        /// Replaces `lines` for rich text; the styles hold scaled font sizes.
+        rich_lines: Vec<Vec<(String, CellStyle)>>,
         font_size: f32,
         indent_width: f32,
         style: CellStyle,
@@ -4999,7 +5038,48 @@ fn render_xlsx_row(
         } else {
             vec![text]
         };
-        let max_text_width = if text_style.stacked_text {
+        let rich_lines = if cell.runs.is_empty()
+            || rendered_text.is_empty()
+            || text_style.stacked_text
+            || text_style.rotation != 0.0
+        {
+            Vec::new()
+        } else {
+            let runs = cell
+                .runs
+                .iter()
+                .map(|run| {
+                    let font = run.font.unwrap_or(FontStyle {
+                        bold: text_style.bold,
+                        italic: text_style.italic,
+                        underline: text_style.underline,
+                        size: text_style.font_size,
+                        color: text_style.font_color,
+                        preferred_font: text_style.preferred_font,
+                    });
+                    let style = CellStyle {
+                        bold: font.bold,
+                        italic: font.italic,
+                        underline: font.underline,
+                        font_size: font.size * content_scale * font_scale,
+                        font_color: font.color,
+                        preferred_font: font.preferred_font,
+                        ..text_style
+                    };
+                    (run.text.as_str(), style)
+                })
+                .collect::<Vec<_>>();
+            let max_width = text_style
+                .wrap_text
+                .then(|| (cell_width - wrap_padding - indent_width).max(1.0));
+            wrap_rich_text(&runs, max_width)
+        };
+        let max_text_width = if !rich_lines.is_empty() {
+            rich_lines
+                .iter()
+                .map(|line| pieces_width(line))
+                .fold(0.0, f32::max)
+        } else if text_style.stacked_text {
             font_size * 1.2 * lines.len() as f32
         } else {
             lines
@@ -5032,6 +5112,7 @@ fn render_xlsx_row(
             clip_width: if clip_to_cell { cell_width } else { clip_width },
             should_clip,
             lines,
+            rich_lines,
             font_size,
             indent_width,
             style: text_style,
@@ -5051,7 +5132,18 @@ fn render_xlsx_row(
             page.push_clip(text.clip_x, text.cell_y, text.clip_width, text.cell_height);
         }
         let line_height = text.font_size * 1.2;
-        let line_count = text.lines.len();
+        // Largest font size of each line.
+        let line_sizes = if text.rich_lines.is_empty() {
+            vec![text.font_size; text.lines.len()]
+        } else {
+            text.rich_lines
+                .iter()
+                .map(|line| {
+                    let sizes = line.iter().map(|(_, style)| style.font_size);
+                    sizes.reduce(f32::max).unwrap_or(text.font_size)
+                })
+                .collect()
+        };
         let block_height = if text.style.stacked_text {
             text.lines
                 .iter()
@@ -5060,9 +5152,9 @@ fn render_xlsx_row(
                 .unwrap_or(0) as f32
                 * line_height
         } else {
-            line_height * line_count as f32
+            line_sizes.iter().sum::<f32>() * 1.2
         };
-        let baseline_offset = text.font_size * DESCENT;
+        let baseline_offset = line_sizes.last().unwrap_or(&text.font_size) * DESCENT;
         let lowest_baseline = match text.style.vertical_alignment {
             VerticalAlignment::Top => {
                 text.cell_y + text.cell_height - block_height + baseline_offset
@@ -5193,15 +5285,21 @@ fn render_xlsx_row(
             }
             continue;
         }
-        for (line_index, line) in text.lines.into_iter().enumerate() {
-            let text_width = styled_text_width_with_font(
-                &line,
-                text.font_size,
-                text.style.bold,
-                text.style.italic,
-                text.style.preferred_font,
-            );
-            let x = match text.style.horizontal_alignment {
+        let lines = if text.rich_lines.is_empty() {
+            let style = CellStyle {
+                font_size: text.font_size,
+                ..text.style
+            };
+            text.lines
+                .into_iter()
+                .map(|line| vec![(line, style)])
+                .collect()
+        } else {
+            text.rich_lines
+        };
+        for (line_index, line) in lines.into_iter().enumerate() {
+            let text_width = pieces_width(&line);
+            let mut x = match text.style.horizontal_alignment {
                 HorizontalAlignment::Center => {
                     text.cell_x + (text.cell_width - text_width).max(0.0) / 2.0
                 }
@@ -5226,46 +5324,104 @@ fn render_xlsx_row(
                         }
                 }
             };
-            let text_y = lowest_baseline + (line_count - line_index - 1) as f32 * line_height;
-            page.add_styled_text(
-                &line,
-                x,
-                text_y,
-                text.font_size,
-                PdfTextStyle {
-                    color: text.style.font_color,
-                    bold: text.style.bold,
-                    italic: text.style.italic,
-                    preferred_font: text.style.preferred_font,
-                },
-            );
-            if text.style.underline && !line.is_empty() {
-                let underline_y = text_y - text.font_size * 0.1;
-                page.add_line(
+            let text_y = lowest_baseline - baseline_offset
+                + line_sizes[line_index + 1..].iter().sum::<f32>() * 1.2
+                + line_sizes[line_index] * DESCENT;
+            for (piece, style) in line {
+                let piece_width = pieces_width(&[(piece.clone(), style)]);
+                page.add_styled_text(
+                    &piece,
                     x,
-                    underline_y,
-                    x + text_width,
-                    underline_y,
-                    text.style.font_color,
-                    text.font_size * 0.06,
+                    text_y,
+                    style.font_size,
+                    PdfTextStyle {
+                        color: style.font_color,
+                        bold: style.bold,
+                        italic: style.italic,
+                        preferred_font: style.preferred_font,
+                    },
                 );
-            }
-            if text.style.strike && !line.is_empty() {
-                let strike_y = text_y + text.font_size * 0.32;
-                page.add_line(
-                    x,
-                    strike_y,
-                    x + text_width,
-                    strike_y,
-                    text.style.font_color,
-                    (text.font_size * 0.06).max(0.35),
-                );
+                let mut rule = |offset: f32, width: f32| {
+                    let y = text_y + style.font_size * offset;
+                    page.add_line(x, y, x + piece_width, y, style.font_color, width);
+                };
+                if style.underline && !piece.is_empty() {
+                    rule(-0.1, style.font_size * 0.06);
+                }
+                if style.strike && !piece.is_empty() {
+                    rule(0.32, (style.font_size * 0.06).max(0.35));
+                }
+                x += piece_width;
             }
         }
         if text.should_clip {
             page.pop_clip();
         }
     }
+}
+
+fn pieces_width(pieces: &[(String, CellStyle)]) -> f32 {
+    pieces
+        .iter()
+        .map(|(text, style)| {
+            styled_text_width_with_font(
+                text,
+                style.font_size,
+                style.bold,
+                style.italic,
+                style.preferred_font,
+            )
+        })
+        .sum()
+}
+
+/// Breaks rich text at line feeds and, with `max_width`, like
+/// `wrap_cell_text_with_font`. Without it line feeds become spaces.
+fn wrap_rich_text(
+    runs: &[(&str, CellStyle)],
+    max_width: Option<f32>,
+) -> Vec<Vec<(String, CellStyle)>> {
+    let characters = runs
+        .iter()
+        .enumerate()
+        .flat_map(|(run, (text, _))| text.chars().map(move |character| (character, run)))
+        .collect::<Vec<_>>();
+    let pieces = |line: &[(char, usize)]| {
+        line.chunk_by(|left, right| left.1 == right.1)
+            .map(|chunk| {
+                let text = chunk
+                    .iter()
+                    .map(|(character, _)| if *character == '\n' { ' ' } else { *character })
+                    .collect::<String>();
+                (text, runs[chunk[0].1].1)
+            })
+            .collect::<Vec<_>>()
+    };
+    let Some(max_width) = max_width else {
+        return vec![pieces(&characters)];
+    };
+    let mut lines = Vec::new();
+    for paragraph in characters.split(|(character, _)| *character == '\n') {
+        let mut start = 0;
+        for end in 1..=paragraph.len() {
+            if end - start < 2 || pieces_width(&pieces(&paragraph[start..end])) <= max_width {
+                continue;
+            }
+            let last = end - 1;
+            let space = paragraph[start..last]
+                .iter()
+                .rposition(|(character, _)| character.is_whitespace())
+                .filter(|space| *space > 0);
+            let (line_end, next) = match space {
+                Some(space) => (start + space, start + space + 1),
+                None => (last, last),
+            };
+            lines.push(pieces(&paragraph[start..line_end]));
+            start = next;
+        }
+        lines.push(pieces(&paragraph[start..]));
+    }
+    lines
 }
 
 /// Draws the lines as one block, rotated by `style.rotation`, whose bounding

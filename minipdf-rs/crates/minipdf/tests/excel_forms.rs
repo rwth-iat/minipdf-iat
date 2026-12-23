@@ -397,3 +397,23 @@ fn underlines_text() {
         1
     );
 }
+
+#[test]
+fn draws_rich_text_runs_with_their_own_fonts() {
+    let page = Book {
+        xfs: r#"<xf fontId="0"/><xf fontId="0"><alignment wrapText="1"/></xf>"#,
+        sheet: format!(r#"<cols><col min="1" max="1" width="14"/></cols><sheetData><row r="1" ht="40"><c r="A1" s="1" t="inlineStr"><is><r><t xml:space="preserve">Label </t></r><r><rPr><b/><sz val="5"/><rFont val="Arial"/></rPr><t>small note that wraps</t></r></is></c></row></sheetData>{MARGINS}"#),
+        ..Book::default()
+    }
+    .page();
+    let (label_x, label_y) = position(&page, "Label ");
+    let first = page
+        .lines()
+        .find(|line| line.starts_with("BT /F2 5.00 Tf") && line.contains("(small"))
+        .expect("bold small run on the first line");
+    assert!(first.contains(&format!(" {label_y:.2} Td")), "{first}");
+    // Advance of "Label " in Helvetica 10.
+    let x: f32 = first.split(' ').nth(8).unwrap().parse().unwrap();
+    assert!((x - label_x - 27.24).abs() < 0.05, "{x} {label_x}");
+    assert_eq!(page.matches("BT /F2 5.00 Tf").count(), 2, "wraps once");
+}
