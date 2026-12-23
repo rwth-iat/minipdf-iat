@@ -106,7 +106,7 @@ const MARGINS: &str =
 #[test]
 fn draws_text_rotated_by_90_degrees_as_rotated_text() {
     let page = Book {
-        xfs: r#"<xf/><xf><alignment horizontal="center" vertical="center" textRotation="90"/></xf><xf><alignment horizontal="center" vertical="center" textRotation="180"/></xf>"#,
+        xfs: r#"<xf/><xf fontId="0"><alignment horizontal="center" vertical="center" textRotation="90"/></xf><xf fontId="0"><alignment horizontal="center" vertical="center" textRotation="180"/></xf>"#,
         sheet: format!(r#"<cols><col min="1" max="2" width="8"/></cols><sheetData><row r="1" ht="60"><c r="A1" s="1"><v>4.5</v></c><c r="B1" s="2"><v>7.25</v></c></row></sheetData>{MARGINS}"#),
         ..Book::default()
     }
@@ -345,7 +345,7 @@ fn applies_the_decimal_separator_to_numbers_only() {
 #[test]
 fn keeps_the_start_of_top_aligned_text_that_is_taller_than_its_cell() {
     let page = Book {
-        xfs: r#"<xf/><xf><alignment vertical="top" wrapText="1"/></xf><xf><alignment vertical="center" wrapText="1"/></xf>"#,
+        xfs: r#"<xf/><xf fontId="0"><alignment vertical="top" wrapText="1"/></xf><xf fontId="0"><alignment vertical="center" wrapText="1"/></xf>"#,
         sheet: format!(r#"<cols><col min="1" max="2" width="8"/></cols><sheetData><row r="1" ht="15"><c r="A1" s="1" t="inlineStr"><is><t>one&#10;two</t></is></c><c r="B1" s="2" t="inlineStr"><is><t>abc&#10;def</t></is></c></row></sheetData>{MARGINS}"#),
         ..Book::default()
     }

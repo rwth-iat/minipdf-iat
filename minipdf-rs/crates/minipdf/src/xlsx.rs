@@ -6,7 +6,8 @@ use unicode_bidi::{bidi_class, BidiClass};
 use zip::ZipArchive;
 
 use crate::pdf::{
-    helvetica_glyph_width, styled_text_width_with_font, PdfColor, PdfDocument, PdfTextStyle,
+    helvetica_glyph_width, styled_text_width_with_font, PdfColor, PdfDocument, PdfPage,
+    PdfTextStyle,
 };
 use crate::{numfmt, read_zip_text, ConversionOptions, MiniPdfError, PageSize, Result};
 
@@ -39,6 +40,12 @@ const CENTERED_VML_IMAGE_VERTICAL_SCALE: f32 = 1.017;
 const CENTERED_VML_IMAGE_VERTICAL_OFFSET: f32 = 4.8;
 const SVG_FALLBACK_HORIZONTAL_SCALE: f32 = 0.972;
 const GROUP_DRAWING_TOP_OFFSET: f32 = 0.96;
+/// Turns `border_style_width` into Excel's 1, 2 and 3 pixels at 96 dpi.
+const BORDER_SCALE: f32 = 1.5;
+/// Space between a vertical cell edge and its text at 100 percent.
+const CELL_PADDING: f32 = 3.0;
+/// Baseline above the bottom of a text line, in font sizes.
+const DESCENT: f32 = 0.25;
 const CALIBRI_FITTING_SCALE: f32 = 0.85;
 const ROW_HEIGHT: f32 = 15.0;
 const COL_WIDTH: f32 = 47.4;
@@ -59,6 +66,7 @@ struct SheetData {
     merges: Vec<MergeRange>,
     row_breaks: Vec<usize>,
     default_row_height: f32,
+    default_column_width: f32,
     print_title_rows: Option<(usize, usize)>,
     page_setup: SheetPageSetup,
     footer: Option<SheetFooter>,
@@ -129,6 +137,9 @@ struct CellStyle {
     indent: f32,
     wrap_text: bool,
     stacked_text: bool,
+    /// Degrees counterclockwise.
+    rotation: f32,
+    underline: bool,
     preferred_font: Option<&'static str>,
 }
 
@@ -146,11 +157,19 @@ struct CellBorders {
     right_dotted: bool,
     top_dotted: bool,
     bottom_dotted: bool,
+    diagonal: Option<PdfColor>,
+    diagonal_width: f32,
+    diagonal_up: bool,
+    diagonal_down: bool,
 }
 
 impl CellBorders {
     fn any(self) -> bool {
-        self.left.is_some() || self.right.is_some() || self.top.is_some() || self.bottom.is_some()
+        self.left.is_some()
+            || self.right.is_some()
+            || self.top.is_some()
+            || self.bottom.is_some()
+            || self.diagonal.is_some()
     }
 }
 
@@ -224,6 +243,8 @@ impl Default for CellStyle {
             indent: 0.0,
             wrap_text: false,
             stacked_text: false,
+            rotation: 0.0,
+            underline: false,
             preferred_font: None,
         }
     }
@@ -233,6 +254,7 @@ impl Default for CellStyle {
 struct FontStyle {
     bold: bool,
     italic: bool,
+    underline: bool,
     size: f32,
     color: PdfColor,
     preferred_font: Option<&'static str>,
@@ -260,6 +282,7 @@ impl Default for FontStyle {
         Self {
             bold: false,
             italic: false,
+            underline: false,
             size: CELL_FONT_SIZE,
             color: PdfColor::BLACK,
             preferred_font: None,
@@ -429,6 +452,10 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
         apply_sheet_conditional_formats(&sheet_xml, &mut rows, &styles)?;
         let mut column_widths = read_column_widths_with_mdw(&sheet_xml, styles.max_digit_width)?;
         let default_row_height = read_default_row_height(&sheet_xml)?;
+        let default_column_width = default_column_width(
+            &roxmltree::Document::parse(&sheet_xml)?,
+            styles.max_digit_width,
+        );
         let mut images = read_sheet_images(
             &mut archive,
             &path,
@@ -472,6 +499,7 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
             merges,
             row_breaks,
             default_row_height,
+            default_column_width,
             print_title_rows: sheet_print_title_rows,
             page_setup,
             footer: read_sheet_footer(&sheet_xml)?,
@@ -491,6 +519,10 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
             apply_sheet_conditional_formats(&sheet_xml, &mut rows, &styles)?;
             let column_widths = read_column_widths_with_mdw(&sheet_xml, styles.max_digit_width)?;
             let default_row_height = read_default_row_height(&sheet_xml)?;
+            let default_column_width = default_column_width(
+                &roxmltree::Document::parse(&sheet_xml)?,
+                styles.max_digit_width,
+            );
             let images = read_sheet_images(
                 &mut archive,
                 "xl/worksheets/sheet1.xml",
@@ -518,6 +550,7 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
                 merges: read_merge_ranges(&sheet_xml)?,
                 row_breaks: read_row_breaks(&sheet_xml)?,
                 default_row_height,
+                default_column_width,
                 print_title_rows: None,
                 page_setup,
                 footer: read_sheet_footer(&sheet_xml)?,
@@ -542,6 +575,7 @@ fn read_xlsx_sheets(input: &[u8]) -> Result<Vec<SheetData>> {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: ROW_HEIGHT,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -877,6 +911,7 @@ fn read_column_widths(sheet_xml: &str) -> Result<Vec<f32>> {
 
 fn read_column_widths_with_mdw(sheet_xml: &str, max_digit_width: f32) -> Result<Vec<f32>> {
     let xml = roxmltree::Document::parse(sheet_xml)?;
+    let default_width = default_column_width(&xml, max_digit_width);
     let mut widths = Vec::new();
     for column in xml.descendants().filter(|node| node.has_tag_name("col")) {
         let Some(min) = column
@@ -897,16 +932,39 @@ fn read_column_widths_with_mdw(sheet_xml: &str, max_digit_width: f32) -> Result<
                 .and_then(|value| value.parse::<f32>().ok())
                 .filter(|value| *value > 0.0)
                 .map(|width| excel_column_width_to_points_with_mdw(width, max_digit_width))
-                .unwrap_or(COL_WIDTH)
+                .unwrap_or(default_width)
         };
         if widths.len() < max {
-            widths.resize(max, COL_WIDTH);
+            widths.resize(max, default_width);
         }
         for column_index in min..=max {
             widths[column_index - 1] = width;
         }
     }
     Ok(widths)
+}
+
+/// Width of columns without a `col` element.
+fn default_column_width(sheet: &roxmltree::Document<'_>, max_digit_width: f32) -> f32 {
+    let Some(format) = sheet
+        .descendants()
+        .find(|node| node.has_tag_name("sheetFormatPr"))
+    else {
+        return COL_WIDTH;
+    };
+    let number = |name| {
+        format
+            .attribute(name)
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| *value > 0.0)
+    };
+    if let Some(width) = number("defaultColWidth") {
+        return excel_column_width_to_points_with_mdw(width, max_digit_width);
+    }
+    number("baseColWidth").map_or(COL_WIDTH, |characters| {
+        // Characters plus 5 px padding, rounded up to a multiple of 8 px.
+        ((characters * max_digit_width.floor() + 5.0) / 8.0).ceil() * 8.0 * 0.75
+    })
 }
 
 fn excel_column_width_to_points_with_mdw(char_units: f32, max_digit_width: f32) -> f32 {
@@ -2016,6 +2074,9 @@ fn read_styles<R: std::io::Read + std::io::Seek>(
                         italic: font.children().any(|node| {
                             node.has_tag_name("i") && node.attribute("val") != Some("0")
                         }),
+                        underline: font.children().any(|node| {
+                            node.has_tag_name("u") && node.attribute("val") != Some("none")
+                        }),
                         size: excel_pdf_font_size(font_name, font_size),
                         color: font
                             .children()
@@ -2128,6 +2189,10 @@ fn read_styles<R: std::io::Read + std::io::Seek>(
                             .and_then(|node| node.attribute("wrapText"))
                             .is_some_and(|value| matches!(value, "1" | "true")),
                         stacked_text,
+                        rotation: parse_text_rotation(
+                            alignment.and_then(|node| node.attribute("textRotation")),
+                        ),
+                        underline: font.underline,
                         preferred_font: font.preferred_font,
                     }
                 })
@@ -3103,6 +3168,9 @@ fn parse_cell_borders(border: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]
     let (right, right_width, right_dotted) = side("right");
     let (top, top_width, top_dotted) = side("top");
     let (bottom, bottom_width, bottom_dotted) = side("bottom");
+    let is_set = |name: &str| matches!(border.attribute(name), Some("1" | "true"));
+    let (diagonal_up, diagonal_down) = (is_set("diagonalUp"), is_set("diagonalDown"));
+    let (diagonal, diagonal_width, _) = side("diagonal");
     CellBorders {
         left,
         right,
@@ -3116,6 +3184,10 @@ fn parse_cell_borders(border: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor]
         right_dotted,
         top_dotted,
         bottom_dotted,
+        diagonal: diagonal.filter(|_| diagonal_up || diagonal_down),
+        diagonal_width,
+        diagonal_up,
+        diagonal_down,
     }
 }
 
@@ -3149,52 +3221,51 @@ fn parse_table_borders(border: roxmltree::Node<'_, '_>, theme_colors: &[PdfColor
 }
 
 fn merged_cell_borders(rows: &[RowData], merge_range: &MergeRange) -> CellBorders {
-    let cell_at = |row_index: usize, column_index: usize| {
+    let MergeRange {
+        start_col,
+        end_col,
+        start_row,
+        end_row,
+    } = *merge_range;
+    let borders_at = |row_index: usize, column_index: usize| {
         rows.iter()
             .find(|row| row.index == row_index)
             .and_then(|row| row.cells.get(column_index))
+            .map(|cell| cell.style.borders)
+            .unwrap_or_default()
     };
+    // Colour, width and style of an edge come from its first cell with a border.
+    let left = (start_row..=end_row)
+        .map(|row| borders_at(row, start_col))
+        .find(|borders| borders.left.is_some())
+        .unwrap_or_default();
+    let right = (start_row..=end_row)
+        .map(|row| borders_at(row, end_col))
+        .find(|borders| borders.right.is_some())
+        .unwrap_or_default();
+    let top = (start_col..=end_col)
+        .map(|column| borders_at(start_row, column))
+        .find(|borders| borders.top.is_some())
+        .unwrap_or_default();
+    let bottom = (start_col..=end_col)
+        .map(|column| borders_at(end_row, column))
+        .find(|borders| borders.bottom.is_some())
+        .unwrap_or_default();
     CellBorders {
-        left: (merge_range.start_row..=merge_range.end_row).find_map(|row_index| {
-            cell_at(row_index, merge_range.start_col)?
-                .style
-                .borders
-                .left
-        }),
-        right: (merge_range.start_row..=merge_range.end_row)
-            .find_map(|row_index| cell_at(row_index, merge_range.end_col)?.style.borders.right),
-        top: (merge_range.start_col..=merge_range.end_col).find_map(|column_index| {
-            cell_at(merge_range.start_row, column_index)?
-                .style
-                .borders
-                .top
-        }),
-        bottom: (merge_range.start_col..=merge_range.end_col).find_map(|column_index| {
-            cell_at(merge_range.end_row, column_index)?
-                .style
-                .borders
-                .bottom
-        }),
-        left_width: cell_at(merge_range.start_row, merge_range.start_col)
-            .map(|cell| cell.style.borders.left_width)
-            .unwrap_or(0.0),
-        right_width: cell_at(merge_range.start_row, merge_range.end_col)
-            .map(|cell| cell.style.borders.right_width)
-            .unwrap_or(0.0),
-        top_width: cell_at(merge_range.start_row, merge_range.start_col)
-            .map(|cell| cell.style.borders.top_width)
-            .unwrap_or(0.0),
-        bottom_width: cell_at(merge_range.end_row, merge_range.start_col)
-            .map(|cell| cell.style.borders.bottom_width)
-            .unwrap_or(0.0),
-        left_dotted: cell_at(merge_range.start_row, merge_range.start_col)
-            .is_some_and(|cell| cell.style.borders.left_dotted),
-        right_dotted: cell_at(merge_range.start_row, merge_range.end_col)
-            .is_some_and(|cell| cell.style.borders.right_dotted),
-        top_dotted: cell_at(merge_range.start_row, merge_range.start_col)
-            .is_some_and(|cell| cell.style.borders.top_dotted),
-        bottom_dotted: cell_at(merge_range.end_row, merge_range.start_col)
-            .is_some_and(|cell| cell.style.borders.bottom_dotted),
+        left: left.left,
+        right: right.right,
+        top: top.top,
+        bottom: bottom.bottom,
+        left_width: left.left_width,
+        right_width: right.right_width,
+        top_width: top.top_width,
+        bottom_width: bottom.bottom_width,
+        left_dotted: left.left_dotted,
+        right_dotted: right.right_dotted,
+        top_dotted: top.top_dotted,
+        bottom_dotted: bottom.bottom_dotted,
+        // The diagonal belongs to the top left cell.
+        ..borders_at(start_row, start_col)
     }
 }
 
@@ -3230,6 +3301,15 @@ fn parse_vertical_alignment(value: Option<&str>) -> VerticalAlignment {
         Some("top") => VerticalAlignment::Top,
         Some("center") => VerticalAlignment::Center,
         _ => VerticalAlignment::Bottom,
+    }
+}
+
+/// `textRotation` counts 1-90 counterclockwise and 91-180 as 1-90 clockwise.
+fn parse_text_rotation(text_rotation: Option<&str>) -> f32 {
+    match text_rotation.and_then(|value| value.parse::<u16>().ok()) {
+        Some(value @ 1..=90) => f32::from(value),
+        Some(value @ 91..=180) => 90.0 - f32::from(value),
+        _ => 0.0,
     }
 }
 
@@ -3368,6 +3448,7 @@ fn read_sheet_rows(
             .iter()
             .find(|(start, end, _)| column >= *start && column <= *end)
             .map(|(_, _, style)| *style)
+            .or_else(|| styles.cells.first().copied())
             .unwrap_or_default()
     };
     let implicit_cell = |column: usize| CellData {
@@ -3954,8 +4035,7 @@ fn render_sheet(
 ) {
     let column_count = rendered_column_count(sheet);
     let mut widths = sheet.column_widths.clone();
-    widths.resize(column_count, COL_WIDTH);
-    widths.truncate(column_count);
+    widths.resize(column_count, sheet.default_column_width);
     let unscaled_width = widths.iter().sum::<f32>();
     if sheet.page_setup.page_size_from_printer
         && sheet.page_setup.fit_to_width
@@ -4020,6 +4100,10 @@ fn render_sheet(
             content_scale =
                 content_scale.min((usable_height / (unscaled_height * vertical_scale)).min(1.0));
         }
+    }
+    if sheet.page_setup.fit_to_width || sheet.page_setup.fit_to_height {
+        // Excel prints whole percentages; the tolerance absorbs float noise.
+        content_scale = ((content_scale * 100.0 + 0.001).floor() / 100.0).max(0.1);
     }
     let horizontal_scale = xlsx_horizontal_scale(sheet);
     let horizontal_geometry_scale = content_scale
@@ -4758,7 +4842,7 @@ fn render_xlsx_row(
         let border_scale = if sheet.page_setup.o365_printer_fallback {
             O365_PRINTER_FALLBACK_BORDER_SCALE
         } else {
-            1.0
+            BORDER_SCALE * content_scale
         };
         if let Some(fill) = cell.style.fill_color {
             let previous_cell = column_index
@@ -4773,7 +4857,7 @@ fn render_xlsx_row(
                 });
             let extend_fill = merge_end == column_end
                 || next_cell.is_some_and(|next| next.style.fill_color == Some(fill));
-            page.add_rect(
+            page.add_background_rect(
                 cell_x - if extend_left { CELL_BORDER_WIDTH } else { 0.0 },
                 cell_y,
                 cell_width
@@ -4783,92 +4867,60 @@ fn render_xlsx_row(
                 fill,
             );
         }
-        if let Some(border) = cell_borders.bottom {
-            let border_width = cell_borders.bottom_width.max(0.1) * border_scale;
-            let position_offset = if border_width <= 0.5 { 0.6 } else { 0.0 };
-            if cell_borders.bottom_dotted {
-                page.add_dashed_line(
-                    cell_x,
-                    cell_y,
-                    cell_x + cell_width,
-                    cell_y,
-                    border,
-                    border_width,
-                );
+        // Every line is centred on the grid line, so that the borders of two
+        // neighbours cover each other. The ends reach over the corners.
+        let (right_x, top_y) = (cell_x + cell_width, cell_y + cell_height);
+        for (color, width, dotted, start, end) in [
+            (
+                cell_borders.bottom,
+                cell_borders.bottom_width,
+                cell_borders.bottom_dotted,
+                (cell_x, cell_y),
+                (right_x, cell_y),
+            ),
+            (
+                cell_borders.top,
+                cell_borders.top_width,
+                cell_borders.top_dotted,
+                (cell_x, top_y),
+                (right_x, top_y),
+            ),
+            (
+                cell_borders.left,
+                cell_borders.left_width,
+                cell_borders.left_dotted,
+                (cell_x, cell_y),
+                (cell_x, top_y),
+            ),
+            (
+                cell_borders.right,
+                cell_borders.right_width,
+                cell_borders.right_dotted,
+                (right_x, cell_y),
+                (right_x, top_y),
+            ),
+        ] {
+            let Some(color) = color else { continue };
+            let width = width.max(0.1) * border_scale;
+            if dotted {
+                page.add_dashed_line(start.0, start.1, end.0, end.1, color, width);
             } else {
                 page.add_rect(
-                    cell_x,
-                    cell_y - border_width / 2.0 + position_offset,
-                    cell_width,
-                    border_width,
-                    border,
+                    start.0 - width / 2.0,
+                    start.1 - width / 2.0,
+                    end.0 - start.0 + width,
+                    end.1 - start.1 + width,
+                    color,
                 );
             }
         }
-        if let Some(border) = cell_borders.top {
-            let border_width = cell_borders.top_width.max(0.1) * border_scale;
-            let position_offset = if border_width <= 0.5 { 0.6 } else { 0.0 };
-            if cell_borders.top_dotted {
-                page.add_dashed_line(
-                    cell_x,
-                    cell_y + cell_height,
-                    cell_x + cell_width,
-                    cell_y + cell_height,
-                    border,
-                    border_width,
-                );
-            } else {
-                page.add_rect(
-                    cell_x,
-                    cell_y + cell_height - border_width / 2.0 + position_offset,
-                    cell_width,
-                    border_width,
-                    border,
-                );
+        if let Some(color) = cell_borders.diagonal {
+            let width = cell_borders.diagonal_width.max(0.1) * border_scale;
+            if cell_borders.diagonal_down {
+                page.add_line(cell_x, top_y, right_x, cell_y, color, width);
             }
-        }
-        if let Some(border) = cell_borders.left {
-            let border_width = cell_borders.left_width.max(0.1) * border_scale;
-            let position_offset = if border_width <= 0.5 { 0.4 } else { 0.0 };
-            if cell_borders.left_dotted {
-                page.add_dashed_line(
-                    cell_x,
-                    cell_y,
-                    cell_x,
-                    cell_y + cell_height,
-                    border,
-                    border_width,
-                );
-            } else {
-                page.add_rect(
-                    cell_x - border_width / 2.0 - position_offset,
-                    cell_y,
-                    border_width,
-                    cell_height,
-                    border,
-                );
-            }
-        }
-        if let Some(border) = cell_borders.right {
-            let border_width = cell_borders.right_width.max(0.1) * border_scale;
-            let position_offset = if border_width <= 0.5 { 0.4 } else { 0.0 };
-            if cell_borders.right_dotted {
-                page.add_dashed_line(
-                    cell_x + cell_width,
-                    cell_y,
-                    cell_x + cell_width,
-                    cell_y + cell_height,
-                    border,
-                    border_width,
-                );
-            } else {
-                page.add_rect(
-                    cell_x + cell_width - border_width / 2.0 - position_offset,
-                    cell_y,
-                    border_width,
-                    cell_height,
-                    border,
-                );
+            if cell_borders.diagonal_up {
+                page.add_line(cell_x, cell_y, right_x, top_y, color, width);
             }
         }
         let font_scale = if sheet.page_setup.o365_printer_fallback {
@@ -4880,9 +4932,9 @@ fn render_xlsx_row(
         let wrap_padding = if is_kaiti_slash_date(&cell.text, text_style) {
             0.0
         } else if text_style.preferred_font == Some("stkaiti") {
-            3.0
+            CELL_PADDING * content_scale
         } else {
-            6.0
+            2.0 * CELL_PADDING * content_scale
         };
         if text_style.preferred_font == Some("simkai")
             && !should_use_kaiti_fallback(&cell.text, text_style)
@@ -4921,7 +4973,7 @@ fn render_xlsx_row(
                 overflows_left,
             )
         } else {
-            (0.0, cell_width, false)
+            (0.0, cell_width, true)
         };
         let lines = if text_style.stacked_text {
             rendered_text
@@ -4931,9 +4983,14 @@ fn render_xlsx_row(
                 .map(str::to_owned)
                 .collect()
         } else if text_style.wrap_text {
+            let line_space = if text_style.rotation.abs() == 90.0 {
+                cell_height
+            } else {
+                cell_width
+            };
             wrap_cell_text_with_font(
                 rendered_text,
-                (cell_width - wrap_padding - indent_width).max(1.0),
+                (line_space - wrap_padding - indent_width).max(1.0),
                 font_size,
                 text_style.bold,
                 text_style.italic,
@@ -4958,23 +5015,21 @@ fn render_xlsx_row(
                 })
                 .fold(0.0, f32::max)
         };
-        let should_clip =
-            text_style.wrap_text || (max_text_width > clip_width && overflow_is_blocked);
+        // shortcut: rotated text is cut at its own cell, although Excel lets
+        // slanted text run into empty neighbours.
+        let clip_to_cell = text_style.wrap_text || text_style.rotation != 0.0;
+        let should_clip = clip_to_cell || (max_text_width > clip_width && overflow_is_blocked);
         pending_text.push(PendingCellText {
             cell_x,
             cell_y,
             cell_width,
             cell_height,
-            clip_x: if text_style.wrap_text {
+            clip_x: if clip_to_cell {
                 cell_x
             } else {
                 cell_x + clip_offset
             },
-            clip_width: if text_style.wrap_text {
-                cell_width
-            } else {
-                clip_width
-            },
+            clip_width: if clip_to_cell { cell_width } else { clip_width },
             should_clip,
             lines,
             font_size,
@@ -4990,6 +5045,7 @@ fn render_xlsx_row(
         cell_x += column_widths[column_index];
     }
 
+    let padding = CELL_PADDING * content_scale;
     for text in pending_text {
         if text.should_clip {
             page.push_clip(text.clip_x, text.cell_y, text.clip_width, text.cell_height);
@@ -5006,15 +5062,17 @@ fn render_xlsx_row(
         } else {
             line_height * line_count as f32
         };
-        let baseline_offset = text.font_size * 0.2;
+        let baseline_offset = text.font_size * DESCENT;
         let lowest_baseline = match text.style.vertical_alignment {
             VerticalAlignment::Top => {
-                text.cell_y + (text.cell_height - block_height).max(0.0) + baseline_offset
+                text.cell_y + text.cell_height - block_height + baseline_offset
             }
             VerticalAlignment::Center => {
-                text.cell_y + (text.cell_height - block_height).max(0.0) / 2.0 + baseline_offset
+                text.cell_y + (text.cell_height - block_height) / 2.0 + baseline_offset
             }
-            VerticalAlignment::Bottom => text.cell_y + baseline_offset.max(1.0),
+            VerticalAlignment::Bottom => {
+                text.cell_y + baseline_offset.max(1.0) + 0.5 * content_scale
+            }
         } + match text.style.preferred_font {
             Some("framd") => 0.9,
             Some("grandview" | "grandviewdisplay") => 0.6,
@@ -5034,7 +5092,7 @@ fn render_xlsx_row(
             let text_y = lowest_baseline;
             page.add_styled_text(
                 "$",
-                text.cell_x + 3.0,
+                text.cell_x + padding,
                 text_y,
                 text.font_size,
                 PdfTextStyle {
@@ -5053,7 +5111,7 @@ fn render_xlsx_row(
             );
             page.add_styled_text(
                 value,
-                text.cell_x + text.cell_width - value_width - 3.0,
+                text.cell_x + text.cell_width - value_width - padding,
                 text_y,
                 text.font_size,
                 PdfTextStyle {
@@ -5068,6 +5126,19 @@ fn render_xlsx_row(
             }
             continue;
         }
+        if text.style.rotation != 0.0 {
+            draw_rotated_lines(
+                page,
+                &text.lines,
+                (text.cell_x, text.cell_y, text.cell_width, text.cell_height),
+                text.font_size,
+                padding,
+                text.style,
+                text.align_right,
+            );
+            page.pop_clip();
+            continue;
+        }
         if text.style.stacked_text {
             let column_count = text.lines.len();
             let block_width = line_height * column_count as f32;
@@ -5075,8 +5146,8 @@ fn render_xlsx_row(
                 HorizontalAlignment::Center | HorizontalAlignment::General => {
                     text.cell_x + (text.cell_width - block_width).max(0.0) / 2.0
                 }
-                HorizontalAlignment::Right => text.cell_x + text.cell_width - block_width - 3.0,
-                HorizontalAlignment::Left => text.cell_x + 3.0,
+                HorizontalAlignment::Right => text.cell_x + text.cell_width - block_width - padding,
+                HorizontalAlignment::Left => text.cell_x + padding,
             };
             for (column_index, column) in text.lines.into_iter().enumerate() {
                 let characters = column.chars().collect::<Vec<_>>();
@@ -5140,18 +5211,18 @@ fn render_xlsx_row(
                         - if text.indent_width > 0.0 {
                             text.indent_width
                         } else {
-                            3.0
+                            padding
                         }
                 }
                 HorizontalAlignment::General if text.align_right => {
-                    text.cell_x + text.cell_width - text_width - 3.0
+                    text.cell_x + text.cell_width - text_width - padding
                 }
                 HorizontalAlignment::General | HorizontalAlignment::Left => {
                     text.cell_x
                         + if text.indent_width > 0.0 {
                             text.indent_width
                         } else {
-                            3.0
+                            padding
                         }
                 }
             };
@@ -5168,6 +5239,17 @@ fn render_xlsx_row(
                     preferred_font: text.style.preferred_font,
                 },
             );
+            if text.style.underline && !line.is_empty() {
+                let underline_y = text_y - text.font_size * 0.1;
+                page.add_line(
+                    x,
+                    underline_y,
+                    x + text_width,
+                    underline_y,
+                    text.style.font_color,
+                    text.font_size * 0.06,
+                );
+            }
             if text.style.strike && !line.is_empty() {
                 let strike_y = text_y + text.font_size * 0.32;
                 page.add_line(
@@ -5183,6 +5265,72 @@ fn render_xlsx_row(
         if text.should_clip {
             page.pop_clip();
         }
+    }
+}
+
+/// Draws the lines as one block, rotated by `style.rotation`, whose bounding
+/// box is aligned in the cell `(x, y, width, height)`.
+fn draw_rotated_lines(
+    page: &mut PdfPage,
+    lines: &[String],
+    cell: (f32, f32, f32, f32),
+    font_size: f32,
+    padding: f32,
+    style: CellStyle,
+    align_right: bool,
+) {
+    let (cell_x, cell_y, cell_width, cell_height) = cell;
+    let widths = lines
+        .iter()
+        .map(|line| {
+            styled_text_width_with_font(
+                line,
+                font_size,
+                style.bold,
+                style.italic,
+                style.preferred_font,
+            )
+        })
+        .collect::<Vec<_>>();
+    let line_height = font_size * 1.2;
+    let block_width = widths.iter().copied().fold(0.0, f32::max);
+    let block_height = line_height * lines.len() as f32;
+    let (sin, cos) = style.rotation.to_radians().sin_cos();
+    let box_width = (block_width * cos).abs() + (block_height * sin).abs();
+    let box_height = (block_width * sin).abs() + (block_height * cos).abs();
+    let center_x = match style.horizontal_alignment {
+        HorizontalAlignment::Center => cell_x + cell_width / 2.0,
+        HorizontalAlignment::Right => cell_x + cell_width - padding - box_width / 2.0,
+        HorizontalAlignment::General if align_right => {
+            cell_x + cell_width - padding - box_width / 2.0
+        }
+        HorizontalAlignment::General | HorizontalAlignment::Left => {
+            cell_x + padding + box_width / 2.0
+        }
+    };
+    let center_y = match style.vertical_alignment {
+        VerticalAlignment::Top => cell_y + cell_height - padding - box_height / 2.0,
+        VerticalAlignment::Center => cell_y + cell_height / 2.0,
+        VerticalAlignment::Bottom => cell_y + padding + box_height / 2.0,
+    };
+    for (index, (line, width)) in lines.iter().zip(widths).enumerate() {
+        // shortcut: several lines are always centred on each other, add
+        // per-line alignment when a sheet needs it.
+        let along = -width / 2.0;
+        let across = block_height / 2.0 - (index + 1) as f32 * line_height + font_size * DESCENT;
+        page.add_rotated_text(
+            line,
+            center_x + along * cos - across * sin,
+            center_y + along * sin + across * cos,
+            font_size,
+            PdfTextStyle {
+                color: style.font_color,
+                bold: style.bold,
+                italic: style.italic,
+                preferred_font: style.preferred_font,
+            },
+            style.rotation,
+        );
     }
 }
 
@@ -5507,6 +5655,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -5524,6 +5673,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: Some((0, 3)),
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -5542,6 +5692,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: Some((0, 9)),
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -5560,6 +5711,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: Some((0, 9)),
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -5587,6 +5739,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: Some((12, 12)),
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -5608,6 +5761,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -6214,6 +6368,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -6428,6 +6583,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
@@ -6452,6 +6608,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: vec![2],
             default_row_height: 25.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: Some((0, 0)),
             page_setup: SheetPageSetup {
                 page_size: PageSize::new(100.0, 100.0).expect("valid page size"),
@@ -6703,6 +6860,7 @@ mod tests {
             merges: Vec::new(),
             row_breaks: Vec::new(),
             default_row_height: 15.0,
+            default_column_width: COL_WIDTH,
             print_title_rows: None,
             page_setup: SheetPageSetup::default(),
             footer: None,
