@@ -17,13 +17,17 @@ fn to_py_err(error: minipdf::MiniPdfError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
-fn to_options(page_size: Option<(f64, f64)>) -> PyResult<CoreOptions> {
-    let Some((width, height)) = page_size else {
-        return Ok(CoreOptions::default());
-    };
-    let page_size = CorePageSize::new(width as f32, height as f32).map_err(to_py_err)?;
+fn to_options(
+    page_size: Option<(f64, f64)>,
+    decimal_separator: Option<char>,
+) -> PyResult<CoreOptions> {
+    let page_size = page_size
+        .map(|(width, height)| CorePageSize::new(width as f32, height as f32))
+        .transpose()
+        .map_err(to_py_err)?;
     Ok(CoreOptions {
-        page_size: Some(page_size),
+        page_size,
+        decimal_separator,
     })
 }
 
@@ -32,39 +36,53 @@ fn prepare_fonts() -> PyResult<()> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, page_size=None))]
-fn convert_bytes_to_pdf(data: &[u8], page_size: Option<(f64, f64)>) -> PyResult<Vec<u8>> {
+#[pyo3(signature = (data, page_size=None, decimal_separator=None))]
+fn convert_bytes_to_pdf(
+    data: &[u8],
+    page_size: Option<(f64, f64)>,
+    decimal_separator: Option<char>,
+) -> PyResult<Vec<u8>> {
     prepare_fonts()?;
-    minipdf::convert_bytes_to_pdf_with_options(data, &to_options(page_size)?).map_err(to_py_err)
+    minipdf::convert_bytes_to_pdf_with_options(data, &to_options(page_size, decimal_separator)?)
+        .map_err(to_py_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (input_path, output_path, page_size=None))]
+#[pyo3(signature = (input_path, output_path, page_size=None, decimal_separator=None))]
 fn convert_to_pdf(
     input_path: &str,
     output_path: &str,
     page_size: Option<(f64, f64)>,
+    decimal_separator: Option<char>,
 ) -> PyResult<()> {
     prepare_fonts()?;
     minipdf::convert_to_pdf_with_options(
         Path::new(input_path),
         Path::new(output_path),
-        &to_options(page_size)?,
+        &to_options(page_size, decimal_separator)?,
     )
     .map_err(to_py_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (input_path, page_size=None))]
-fn convert_to_pdf_bytes(input_path: &str, page_size: Option<(f64, f64)>) -> PyResult<Vec<u8>> {
+#[pyo3(signature = (input_path, page_size=None, decimal_separator=None))]
+fn convert_to_pdf_bytes(
+    input_path: &str,
+    page_size: Option<(f64, f64)>,
+    decimal_separator: Option<char>,
+) -> PyResult<Vec<u8>> {
     prepare_fonts()?;
-    minipdf::convert_to_pdf_bytes_with_options(Path::new(input_path), &to_options(page_size)?)
-        .map_err(to_py_err)
+    minipdf::convert_to_pdf_bytes_with_options(
+        Path::new(input_path),
+        &to_options(page_size, decimal_separator)?,
+    )
+    .map_err(to_py_err)
 }
 
 #[pyfunction]
-fn register_font(name: &str, data: &[u8]) {
-    minipdf::register_font(name.to_owned(), data.to_vec());
+#[pyo3(signature = (name, data, bold=None, italic=None))]
+fn register_font(name: &str, data: &[u8], bold: Option<bool>, italic: Option<bool>) {
+    minipdf::register_font_face(name.to_owned(), data.to_vec(), bold, italic);
 }
 
 #[pyfunction]

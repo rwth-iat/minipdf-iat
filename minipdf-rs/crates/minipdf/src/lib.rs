@@ -66,20 +66,43 @@ pub struct ConversionOptions {
     pub decimal_separator: Option<char>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RegisteredFont {
     pub name: String,
     pub data: Vec<u8>,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 static REGISTERED_FONTS: OnceLock<Mutex<Vec<RegisteredFont>>> = OnceLock::new();
 
+/// Registers one font face under its family name, for example `Calibri`.
+///
+/// Register the regular, bold, italic and bold italic files under the same
+/// name: the font file itself says which face it is.
 pub fn register_font(name: impl Into<String>, font_data: impl Into<Vec<u8>>) {
+    register_font_face(name, font_data, None, None);
+}
+
+/// Like [`register_font`], but `Some` overrides what the font file says about
+/// being bold or italic.
+pub fn register_font_face(
+    name: impl Into<String>,
+    font_data: impl Into<Vec<u8>>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+) {
+    let data = font_data.into();
+    let face = ttf_parser::Face::parse(&data, 0).ok();
+    let bold = bold.unwrap_or_else(|| face.as_ref().is_some_and(ttf_parser::Face::is_bold));
+    let italic = italic.unwrap_or_else(|| face.as_ref().is_some_and(ttf_parser::Face::is_italic));
     let fonts = REGISTERED_FONTS.get_or_init(|| Mutex::new(Vec::new()));
     let mut fonts = fonts.lock().expect("font registry lock poisoned");
     fonts.push(RegisteredFont {
         name: name.into(),
-        data: font_data.into(),
+        data,
+        bold,
+        italic,
     });
     pdf::clear_font_support_cache();
 }

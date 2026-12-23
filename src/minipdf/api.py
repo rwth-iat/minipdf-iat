@@ -23,12 +23,24 @@ _font_lock = RLock()
 _fonts: list[tuple[str, bytes]] = []
 
 
-def register_font(name: str, font_data: bytes) -> None:
+def register_font(
+    name: str,
+    font_data: bytes,
+    *,
+    bold: bool | None = None,
+    italic: bool | None = None,
+) -> None:
+    """Register one font face under its family name, e.g. "Calibri".
+
+    Call it once per file (regular, bold, italic, bold italic) with the same
+    name: the font file says which face it is. ``bold`` and ``italic`` override
+    that for files with wrong or missing style flags.
+    """
     data = bytes(font_data)
     with _font_lock:
         _fonts.append((name, data))
     if _native is not None:
-        _native.register_font(name, data)
+        _native.register_font(name, data, bold, italic)
 
 
 def registered_fonts() -> tuple[tuple[str, bytes], ...]:
@@ -55,7 +67,9 @@ def convert_bytes_to_pdf(
         if document_format is OfficeFormat.UNKNOWN:
             raise UnsupportedFormatError("unsupported or unknown Office document format")
         try:
-            return _native.convert_bytes_to_pdf(source, _page_size_argument(options))
+            return _native.convert_bytes_to_pdf(
+                source, _page_size_argument(options), options.decimal_separator
+            )
         except Exception as error:
             raise MiniPdfError(f"native conversion failed: {error}") from error
     if document_format is OfficeFormat.DOCX:

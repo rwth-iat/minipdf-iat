@@ -70,7 +70,12 @@ impl FontSupportCache {
             if !self.get_or_probe(index, ch, || probe_font_support(font, ch)) {
                 continue;
             }
-            let preference = font_preference(&font.name, ch, bold, italic, preferred_font);
+            // Faces registered under one family name tie; the style decides.
+            let preference = (
+                font_preference(&font.name, ch, bold, italic, preferred_font),
+                font.bold != bold,
+                font.italic != italic,
+            );
             if selected.is_none_or(|(best, _)| preference < best) {
                 selected = Some((preference, index));
             }
@@ -816,12 +821,13 @@ fn font_preference(
     italic: bool,
     preferred_font: Option<&str>,
 ) -> u8 {
-    let name = name.to_ascii_lowercase();
+    let normalize = |name: &str| name.replace([' ', '-'], "").to_ascii_lowercase();
+    let name = normalize(name);
     if let Some(preferred) = preferred_font {
         let preferred = match preferred.trim() {
             "宋体" | "新宋体" => "simsun".to_owned(),
             "黑体" => "simhei".to_owned(),
-            preferred => preferred.to_ascii_lowercase(),
+            preferred => normalize(preferred),
         };
         let preferred_variant = match (preferred.as_str(), bold, italic) {
             ("arial", true, true) => "arialbi",
@@ -893,7 +899,7 @@ fn font_preference(
         0
     } else if name.starts_with(preferred) {
         1
-    } else if name == "calibri" {
+    } else if name.starts_with("calibri") {
         2
     } else {
         10
@@ -1373,7 +1379,7 @@ mod tests {
         let fonts = (0..300)
             .map(|index| RegisteredFont {
                 name: format!("font-{index}"),
-                data: Vec::new(),
+                ..RegisteredFont::default()
             })
             .collect::<Vec<_>>();
 
@@ -1391,6 +1397,52 @@ mod tests {
 
         assert!(cache.support_by_character.is_empty());
         assert!(cache.selections.is_empty());
+    }
+
+    #[test]
+    fn selects_the_registered_face_with_the_requested_style() {
+        let face = |name: &str, bold, italic| RegisteredFont {
+            name: name.to_owned(),
+            bold,
+            italic,
+            ..RegisteredFont::default()
+        };
+        let one_name = |name| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(|(bold, italic)| face(name, bold, italic))
+        };
+        let style_names = [
+            face("Calibri", false, false),
+            face("Calibri Bold", true, false),
+            face("Calibri Italic", false, true),
+            face("Calibri BoldItalic", true, true),
+        ];
+        for (fonts, family) in [
+            (one_name("Calibri"), None),
+            (one_name("Arial"), Some("arial")),
+            (style_names, None),
+        ] {
+            for reversed in [false, true] {
+                let mut fonts = fonts.clone();
+                if reversed {
+                    fonts.reverse();
+                }
+                let mut cache = FontSupportCache::default();
+                for index in 0..fonts.len() {
+                    cache.get_or_probe(index, 'A', || true);
+                }
+                for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let index = cache
+                        .select_font(&fonts, 'A', bold, italic, family)
+                        .unwrap();
+                    assert_eq!(
+                        (fonts[index].bold, fonts[index].italic),
+                        (bold, italic),
+                        "{family:?} {reversed}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

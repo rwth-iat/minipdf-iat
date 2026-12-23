@@ -36,3 +36,10 @@ class ConversionOptions:
     """Options shared by all supported Office converters."""
 
     page_size: PageSize | None = None
+    #: Decimal separator for XLSX numbers, "." or ",". With "," the thousands
+    #: separator is ".", as in a German Excel. Needs the native engine.
+    decimal_separator: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.decimal_separator not in (None, ".", ","):
+            raise InvalidInputError("decimal separator must be '.' or ','")
