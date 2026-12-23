@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/minipdf",
-    "crates/minipdf-cli",
 ]
 resolver = "2"
 
