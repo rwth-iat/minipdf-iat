@@ -4820,6 +4820,9 @@ fn render_xlsx_row(
 
     let mut cell_x = content_left;
     let mut pending_text = Vec::new();
+    let mut vertical_borders = Vec::new();
+    // Horizontal ranges of text that runs out of its cell.
+    let mut overflows: Vec<(f32, f32)> = Vec::new();
     let empty_cell = CellData::default();
     for column_index in column_start..column_end {
         let merge = sheet.merges.iter().find(|merge| {
@@ -4941,16 +4944,10 @@ fn render_xlsx_row(
         ] {
             let Some(color) = color else { continue };
             let width = width.max(0.1) * border_scale;
-            if dotted {
-                page.add_dashed_line(start.0, start.1, end.0, end.1, color, width);
+            if start.0 == end.0 {
+                vertical_borders.push((color, width, dotted, start, end));
             } else {
-                page.add_rect(
-                    start.0 - width / 2.0,
-                    start.1 - width / 2.0,
-                    end.0 - start.0 + width,
-                    end.1 - start.1 + width,
-                    color,
-                );
+                draw_border(page, color, width, dotted, start, end);
             }
         }
         if let Some(color) = cell_borders.diagonal {
@@ -5095,6 +5092,17 @@ fn render_xlsx_row(
                 })
                 .fold(0.0, f32::max)
         };
+        if merge.is_none() && !text_style.wrap_text && !text_style.stacked_text {
+            let end =
+                (CELL_PADDING * content_scale + indent_width + max_text_width).min(clip_width);
+            if text_style.rotation == 0.0 && !cell.is_numeric && end > cell_width {
+                overflows.push(if overflows_left {
+                    (right_x - end, right_x)
+                } else {
+                    (cell_x, cell_x + end)
+                });
+            }
+        }
         // shortcut: rotated text is cut at its own cell, although Excel lets
         // slanted text run into empty neighbours.
         let clip_to_cell = text_style.wrap_text || text_style.rotation != 0.0;
@@ -5124,6 +5132,14 @@ fn render_xlsx_row(
                 .flatten(),
         });
         cell_x += column_widths[column_index];
+    }
+
+    for (color, width, dotted, start, end) in vertical_borders {
+        // Excel leaves out a border that text of a neighbour runs across.
+        let is_crossed = |(left, right): &(f32, f32)| start.0 > left + 0.1 && start.0 < right - 0.1;
+        if !overflows.iter().any(is_crossed) {
+            draw_border(page, color, width, dotted, start, end);
+        }
     }
 
     let padding = CELL_PADDING * content_scale;
@@ -5162,9 +5178,7 @@ fn render_xlsx_row(
             VerticalAlignment::Center => {
                 text.cell_y + (text.cell_height - block_height) / 2.0 + baseline_offset
             }
-            VerticalAlignment::Bottom => {
-                text.cell_y + baseline_offset.max(1.0) + 0.5 * content_scale
-            }
+            VerticalAlignment::Bottom => text.cell_y + baseline_offset.max(1.0) + content_scale,
         } + match text.style.preferred_font {
             Some("framd") => 0.9,
             Some("grandview" | "grandviewdisplay") => 0.6,
@@ -5357,6 +5371,27 @@ fn render_xlsx_row(
         if text.should_clip {
             page.pop_clip();
         }
+    }
+}
+
+fn draw_border(
+    page: &mut PdfPage,
+    color: PdfColor,
+    width: f32,
+    dotted: bool,
+    start: (f32, f32),
+    end: (f32, f32),
+) {
+    if dotted {
+        page.add_dashed_line(start.0, start.1, end.0, end.1, color, width);
+    } else {
+        page.add_rect(
+            start.0 - width / 2.0,
+            start.1 - width / 2.0,
+            end.0 - start.0 + width,
+            end.1 - start.1 + width,
+            color,
+        );
     }
 }
 

@@ -417,3 +417,22 @@ fn draws_rich_text_runs_with_their_own_fonts() {
     assert!((x - label_x - 27.24).abs() < 0.05, "{x} {label_x}");
     assert_eq!(page.matches("BT /F2 5.00 Tf").count(), 2, "wraps once");
 }
+
+#[test]
+fn hides_the_border_that_overflowing_text_crosses() {
+    let sheet = |text: &str| {
+        Book {
+            borders: r#"<border/><border><left style="thin"/><right style="thin"/></border>"#,
+            xfs: r#"<xf fontId="0"/><xf fontId="0" borderId="1"/>"#,
+            sheet: format!(r#"<cols><col min="1" max="3" width="8"/></cols><sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>{text}</t></is></c><c r="B1" s="1"/><c r="C1" s="1"/></row></sheetData>{MARGINS}"#),
+            ..Book::default()
+        }
+        .page()
+    };
+    // Three cells with two edges each; A|B is drawn by both neighbours.
+    assert_eq!(rects(&sheet("a"), "0.000 0.000 0.000").len(), 6);
+    assert_eq!(
+        rects(&sheet("runs into B only"), "0.000 0.000 0.000").len(),
+        4
+    );
+}
